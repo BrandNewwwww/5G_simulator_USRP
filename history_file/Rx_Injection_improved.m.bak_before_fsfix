@@ -1,0 +1,217 @@
+%% USRP 硬件在环 - 接收端解同步、信号注入与全景分析 
+%帧同步，信号提取，星座图，PDP，CFR，BER，吞吐量，收发功率谱
+
+clear; clc; close all;
+%% 1. 加载参数与真实数据
+disp('=== 1. 加载发送端参数与接收端原始数据 ===');
+rng(2026);
+load('tx_to_usrp.mat', 'simParams', 'final_tx_payload');
+load('rx_from_usrp.mat', 'rcvdSignal');
+%rcvdSignal = final_tx_payload;
+% 【核心参数设定区】：请根据实际硬件情况微调这里
+fs = 1.92e6;              % 系统采样率 (Hz)
+manual_cfo_hz = 0;        % 手动频偏补偿 (Hz)。如果星座图转圈，请在 -1000 到 1000 之间步进调节！
+timing_offset = 0;       % 时序微调旋钮。用于补偿硬件低通滤波器的群时延，通常在 -5 到 +5 之间。
+%% 2. 还原同步字典 (适配全新的“防弹衣”双保护结构)
+large_zc_len  = 211; large_zc_root  = 1;
+small_zc_len  = 71;  small_zc_root  = 2;
+nFrames       = simParams.simulation.nFrames;
+% 【核心修改 1：新增大小保护间隔的定义】
+large_guard_len = 100; % 大同步后的保护带
+small_guard_len = 100; % 每一帧小同步前的防弹衣
+gen_zc = @(N, u) exp(-1j * pi * u * (0:N-1) .* (1:N) / N).';
+large_zc = gen_zc(large_zc_len, large_zc_root);
+small_zc = gen_zc(small_zc_len, small_zc_root);
+% 【核心修改 2：倒推单帧纯净 OFDM 数据的长度，减去小保护带】
+frame_len = (length(final_tx_payload) - large_zc_len - large_guard_len) / nFrames - small_zc_len - small_guard_len;
+disp(['-> 解析出的纯净 OFDM 单帧长度为: ', num2str(frame_len), ' 个采样点']);
+%% 3. 绘制收发信号功率谱密度 (PSD)
+disp('=== 2. 绘制收发信号功率谱 ===');
+figure('Name', '实验：收发基带信号功率谱对比', 'Position', [100, 100, 800, 600]);
+subplot(2,1,1);
+pwelch(final_tx_payload, [], [], [], fs, 'centered');
+title('发射端纯净信号功率谱 (Tx - 仿真器生成)');
+subplot(2,1,2);
+pwelch(rcvdSignal, [], [], [], fs, 'centered');
+title('接收端失真信号功率谱 (Rx - 经过 USRP 空口传输)');
+%% 4. 第一层破解：全局大同步寻峰
+disp('=== 3. 寻找全局大同步峰值 (确定数据包绝对起点) ===');
+[corr_large, lags_large] = xcorr(rcvdSignal, large_zc);
+[~, max_idx_large] = max(abs(corr_large));
+sync_start_idx = lags_large(max_idx_large) + 1;
+figure('Name', '大同步寻峰雷达图'); 
+plot(lags_large, abs(corr_large), 'LineWidth', 1.2); 
+title('大同步 (Large ZC) 互相关雷达图');
+xlabel('采样点延迟 (Lags)'); ylabel('相关系数幅值');
+grid on;
+disp(['-> 大同步精准定位！数据包起点索引: ', num2str(sync_start_idx)]);
+% 【核心修改 3：计算第一个小同步的期望物理起点】
+% 跨过大同步、大保护带，以及第一个小保护带
+expected_small_zc_start = sync_start_idx + large_zc_len + large_guard_len + small_guard_len;
+%% 5. 初始化维也纳仿真器接收机
+disp('=== 4. 唤醒维也纳仿真器接收侧链路 ===');       
+iSweep = 1; 
+simParams.UpdateSweepValue(iSweep);
+[Links, BS, UE] = Topology.getTopology(simParams);
+Links = simParams.initializeLinks(Links, BS, UE);
+nBS = length(BS); nUE = length(UE);
+collected_results = cell(1, nFrames);
+%% 6. 第二层破解：逐帧切割与维也纳解调引擎
+disp('=== 5. 开始逐帧解包并送入维也纳解码核心 ===');
+for iFrame = 1:nFrames
+    % 更新内部链路状态
+    for iBS = 1:nBS
+        for iLink = 1:length(Links)
+            if simParams.simulation.simulateDownlink && ~isempty(Links{BS{iBS}.ID, iLink})
+                Links{BS{iBS}.ID, iLink}.updateLink(simParams, Links, iFrame);
+            end
+        end
+    end
+    % ---- 核心操作 A：自适应小同步寻峰 (抗 SFO 漂移) ----
+    % 【核心修改 4：大幅放宽搜索窗口，并将锚点设为期望起点】
+    search_window_size = small_zc_len + 2000; % 留出 2000 个点的冗余对抗硬件时钟漂移
+    window_start = max(1, expected_small_zc_start - 1000); % 往前看 1000 点
+    window_end = window_start + search_window_size - 1;
+    if window_end > length(rcvdSignal)
+        error(['数据截断异常！第 ', num2str(iFrame), ' 帧超出接收文件长度。']);
+    end
+    search_window = rcvdSignal(window_start:window_end);
+    [corr_small, lags_small] = xcorr(search_window, small_zc);
+    [~, max_idx_small] = max(abs(corr_small));
+    exact_small_zc_start = window_start + lags_small(max_idx_small);
+    
+    % ========================================================
+    % % >>> 核心修改：多帧抽样展示小同步雷达图 (第 1, 2, 10, 20 帧) <<<
+    % frames_to_show = []; % 你想看哪几帧，直接改这个数组就行！
+    % 
+    % if ismember(iFrame, frames_to_show)
+    %     % 如果是第一次触发画图，就新建一个大画布
+    %     if iFrame == frames_to_show(1)
+    %         figure('Name', '小同步寻峰抽样检查 (验证防弹衣是否全局有效)', 'Position', [150, 150, 1000, 800]);
+    %     end
+    % 
+    %     % 确定当前应该画在 2x2 拼图的第几个格子里
+    %     plot_idx = find(frames_to_show == iFrame);
+    %     subplot(2, 2, plot_idx); 
+    % 
+    %     plot(lags_small, abs(corr_small), 'LineWidth', 1.2, 'Color', '#77AC30');
+    %     title(sprintf('第 %d 帧小同步局部寻峰雷达图', iFrame));
+    %     xlabel('搜索窗口内的相对延迟 (Lags)'); 
+    %     ylabel('相关系数幅值');
+    %     grid on;
+    % end
+    % ========================================================
+
+    % ---- 核心操作 B：切除小同步，提取纯净数据 ----
+    frame_data_start = exact_small_zc_start + small_zc_len + timing_offset;
+    frame_data_end   = frame_data_start + frame_len - 1;
+    pure_rx_frame    = rcvdSignal(frame_data_start:frame_data_end);
+    % 【核心修改 5：更新下一帧的期望起点，防止累积误差】
+    % 下一个小同步 = 当前小同步真实点 + 小同步长度 + 数据长度 + 下一个小保护带
+    expected_small_zc_start = exact_small_zc_start + small_zc_len + frame_len + small_guard_len;
+    % 强制列向量
+    if size(pure_rx_frame, 2) == 1
+        pure_rx_frame = pure_rx_frame(:); 
+    end
+    % ---- 核心操作 C：CFO 载波频偏补偿 ----(开头已经设为0，不补偿）
+    t_vec = (0:length(pure_rx_frame)-1)' / fs;
+    pure_rx_frame = pure_rx_frame .* exp(-1j * 2 * pi * manual_cfo_hz * t_vec);
+    % ---- 核心操作 D：注入维也纳仿真器 ----
+    for iBS = 1:nBS
+        BS{iBS}.generateTransmitSignal(Links);
+    end
+    primaryLink = Links{UE{1}.TransmitBS(1), UE{1}.ID};
+    primaryLink.generateReceiveSignal(); 
+    % 精准功率归一化
+    zc_rms_ref = rms(large_zc);
+    current_zc_rms = rms(rcvdSignal(sync_start_idx : sync_start_idx+large_zc_len-1));
+    power_scale = zc_rms_ref / current_zc_rms;
+    pure_rx_frame = pure_rx_frame * power_scale;
+    % 覆盖真实数据并解码
+    primaryLink.ReceiveSignal = pure_rx_frame;
+    if simParams.simulation.simulateDownlink
+        for iUE = 1:nUE
+            UE{iUE}.processReceiveSignal(pure_rx_frame, Links, simParams);
+        end
+    end
+    % ---- 核心操作 E：拦截数据，纯手工画图 (仅在第1帧画) ----
+    if iFrame == 1
+        rx_symbols = primaryLink.Modulator.text; 
+        figure('Name', '实验：空口接收星座图');
+        plot(real(rx_symbols(:)), imag(rx_symbols(:)), 'r.', 'MarkerSize', 4);
+        title(['实际物理空口接收星座图 (Rx) - 当前频偏补偿: ', num2str(manual_cfo_hz), ' Hz']);
+        xlabel('I'); ylabel('Q'); grid on; axis square;
+        xlim([-2 2]); ylim([-2 2]);
+        H_est = primaryLink.Modulator.Channel(:,:,1,1); 
+        figure('Name', '实验：信道频率响应 (CFR)');
+        mesh(abs(H_est));
+        title('物理空口信道频率响应估计');
+        xlabel('OFDM 符号'); ylabel('子载波序号'); zlabel('绝对幅值');
+        grid on;
+        H_est_time = ifft(H_est, [], 1);
+        pdp = mean(abs(H_est_time).^2, 2); 
+        figure('Name', '实验：功率延迟谱 (PDP)');
+        plot(10*log10(pdp), 'LineWidth', 2, 'Color', '#D95319');
+        title('信道功率延迟谱 (Power Delay Profile)');
+        xlabel('多径延迟 (Tap Index)'); ylabel('相对功率 (dB)'); grid on;
+    end
+    % ---- 核心操作 E：拦截数据，暴力寻找软件真实刀口 ----
+    % if iFrame == 1
+    %     figure('Name', '自回环刀口扫描测试', 'Position', [100, 100, 1200, 800]);
+    % 
+    %     % 我们在 -20 到 +20 之间扫描切片刀口
+    %     scan_range = 8:1:16; % 选 7 个典型值
+    % 
+    %     for k = 1:length(scan_range)
+    %         test_offset = scan_range(k);
+    % 
+    %         % 临时切片
+    %         tmp_start = exact_small_zc_start + small_zc_len + test_offset;
+    %         tmp_end   = tmp_start + frame_len - 1;
+    %         tmp_frame = rcvdSignal(tmp_start : tmp_end);
+    %         if size(tmp_frame, 2) == 1, tmp_frame = tmp_frame(:); end
+    % 
+    %         % 送入仿真器解调 (覆盖数据)
+    %         primaryLink.ReceiveSignal = tmp_frame;
+    %         for iUE = 1:nUE
+    %             UE{iUE}.processReceiveSignal(tmp_frame, Links, simParams);
+    %         end
+    % 
+    %         % 提取正确的星座图数据
+    %         rx_symbols_test = primaryLink.Modulator.text; 
+    % 
+    %         % 画在子图里
+    %         subplot(2, 4, k);
+    %         plot(real(rx_symbols_test(:)), imag(rx_symbols_test(:)), 'r.', 'MarkerSize', 2);
+    %         title(['Offset = ', num2str(test_offset)]);
+    %         axis square; xlim([-2 2]); ylim([-2 2]); grid on;
+    %     end
+    % end
+    % 收集误码率数据
+    primaryLink.calculateSNR(simParams.constants.BOLTZMANN, simParams.phy.temperature);
+    collected_results{iFrame} = primaryLink.getResults(simParams.simulation.saveData);
+    fprintf('-> Frame %02d/%02d 解码分析完毕.\n', iFrame, nFrames);
+end
+%% 7. 最终性能统计 (BER & 吞吐量)
+disp('=== 6. 手工统计最终性能指标 ===');
+throughput_mbps = zeros(1, nFrames);
+bler = zeros(1, nFrames);
+for i = 1:nFrames
+    res = collected_results{i};
+    throughput_mbps(i) = res.throughput * 1e-6; 
+    bler(i) = res.BLER;
+end
+figure('Name', '实验：系统吞吐量与误块率统计', 'Position', [150, 150, 800, 400]);
+yyaxis left;
+plot(1:nFrames, throughput_mbps, '-o', 'LineWidth', 2);
+ylabel('瞬时吞吐量 (Mbps)');
+ylim([0, max(throughput_mbps)*1.2 + 0.1]); 
+yyaxis right;
+plot(1:nFrames, bler, '-s', 'LineWidth', 2);
+ylabel('误块率 (BLER)');
+ylim([-0.1, 1.1]);
+title('物理层空口传输实时性能监控');
+xlabel('数据帧序号 (Frame Index)');
+grid on;
+save('HIL_Final_Results.mat', 'rcvdSignal', 'collected_results');
+disp('=== 测试完毕！===');

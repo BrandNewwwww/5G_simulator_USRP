@@ -1,0 +1,100 @@
+% %% USRP 硬件发射端驱动代码 (USRP_Tx.m)
+% clear; clc;
+% 
+% % 1. 加载打包好的发射数据
+% % 这里会载入 final_tx_payload (152931x1) 和 simParams
+% load('tx_to_usrp.mat'); 
+% 
+% % 2. USRP 硬件参数配置 (请根据实验室实际情况修改 IP 和 平台)
+% txPlatform      = 'X310';               % USRP 型号
+% txIPAddress     = '192.168.10.81';       % 发射端 USRP 的 IP 地址
+% txCenterFreq    = simParams.simulation.centerFrequency; % 2.5 GHz (从维也纳参数读取)
+% txGain          = 10;                   % 发射增益 (dB) - 【注意】实验室面对面测试请先调低，比如 0~10，避免烧毁！
+% txClockRate     = 184.32e6;                % X310 主时钟 (匹配 1.92M 采样率)
+% txInterpolation = 96;                  % 192M / 100 = 1.92 MHz 完美匹配
+% 
+% % 3. 初始化发送端对象 (参考图片中的官方格式)
+% radioTx = comm.SDRuTransmitter(...
+%     'Platform',             txPlatform, ...
+%     'IPAddress',            txIPAddress, ...
+%     'MasterClockRate',      txClockRate, ...
+%     'CenterFrequency',      txCenterFreq, ...
+%     'Gain',                 txGain, ...
+%     'InterpolationFactor',  txInterpolation);
+% 
+% radioTx.UnderrunOutputPort = true;
+% 
+% % 4. 开启循环发送
+% disp('USRP 发射端已启动，正在循环发送数据... (按 Ctrl+C 终止)');
+% txSig = final_tx_payload; 
+% 
+% % 进入死循环发送
+% try
+%     while true
+%         radioTx(txSig);
+%     end
+% % catch
+% %     % 如果手动停止 (Ctrl+C)，安全释放硬件资源
+% %     release(radioTx);
+% %     disp('发射终止，已释放硬件资源。');
+% % end
+% catch ME  % 捕捉错误信息并存入 ME 变量
+%     % 如果手动停止 (Ctrl+C) 或发生错误，安全释放硬件资源
+%     release(radioTx);
+%     disp('发射终止，已释放硬件资源。');
+% 
+%     % 把被隐藏的真实报错原因打印出来
+%     disp('-------- 隐藏的报错原因如下 --------');
+%     disp(ME.message); 
+% end
+%% USRP 硬件发射端驱动代码 (USRP_Tx.m) 
+clear; clc;
+
+% 1. 加载打包好的发射数据
+load('tx_to_usrp.mat', 'final_tx_payload', 'simParams'); 
+
+% 2. USRP 硬件参数配置 
+txPlatform      = 'X310';               
+txIPAddress     = '192.168.255.81';       
+txCenterFreq    = simParams.simulation.centerFrequency; 
+txGain          = 10;                   % 【注意】先调低，比如 0~10，避免烧毁！
+txClockRate     = 184.32e6;                
+txInterpolation = 96;                  
+
+% 3. 初始化发送端对象
+radioTx = comm.SDRuTransmitter(...
+    'Platform',             txPlatform, ...
+    'IPAddress',            txIPAddress, ...
+    'MasterClockRate',      txClockRate, ...
+    'CenterFrequency',      txCenterFreq, ...
+    'Gain',                 txGain, ...
+    'InterpolationFactor',  txInterpolation);
+radioTx.UnderrunOutputPort = true;
+
+% 4. 开启循环发送
+disp('USRP 发射端已启动，正在连续发送数据... (按 Ctrl+C 终止)');
+txSig = final_tx_payload; 
+loop_count = 0;
+
+try
+    while true
+        % 【核心修改 3】：实时监控发送欠载状态
+        underrun = step(radioTx, txSig);
+        loop_count = loop_count + 1;
+        
+        if underrun
+            fprintf('循环 %d: 发生欠载 (Underrun - U)，两次发送间将产生物理停顿。\n', loop_count);
+        elseif mod(loop_count, 10) == 0
+            fprintf('已成功发送 %d 个循环...\n', loop_count);
+        end
+    end
+catch ME  
+    release(radioTx);
+    disp('发射终止，已释放硬件资源。');
+    
+    % 如果不是用户主动 Ctrl+C 中断，则打印错误
+    if ~strcmp(ME.identifier, 'MATLAB:strtearly')
+        disp('-------- 异常报错原因如下 --------');
+        disp(ME.message); 
+    end
+end

@@ -1,0 +1,116 @@
+% %% USRP 硬件接收端采集代码 (USRP_Rx.m)
+% clear; clc;
+% 
+% % 1. 基础参数获取
+% load('tx_to_usrp.mat', 'final_tx_payload', 'simParams');
+% payload_length = length(final_tx_payload); % 你发送的一个大包长度 (152931)
+% 
+% % 2. USRP 硬件参数配置 (请修改为接收端的 IP)
+% rxPlatform      = 'X310';               
+% rxIPAddress     = '192.168.40.3';       % 接收端 USRP 的 IP 地址 (不要和发送端写一样了)
+% rxCenterFreq    = simParams.simulation.centerFrequency; 
+% rxGain          = 15;                   % 接收增益 (dB) 
+% rxClockRate     = 184.32e6;               
+% rxDecimation    = 96;                  % 抽取因子，192M / 100 = 1.92 MHz
+% 
+% % 【关键点】：我们要录多长的数据？
+% % 为了保证在随机开启接收的情况下，一定能完整地“框住”至少一个你发送的大包，
+% % 我们通常设置单次截取长度为 发射数据长度的 3 倍。
+% capture_length  = payload_length * 3;   
+% 
+% % 3. 初始化接收端对象 (参考图片中的格式)
+% radioRx = comm.SDRuReceiver(...
+%     'Platform',             rxPlatform, ...
+%     'IPAddress',            rxIPAddress, ...
+%     'MasterClockRate',      rxClockRate, ...
+%     'CenterFrequency',      rxCenterFreq, ...
+%     'Gain',                 rxGain, ...
+%     'DecimationFactor',     rxDecimation, ...
+%     'SamplesPerFrame',      capture_length, ... 
+%     'OutputDataType',       'double');
+% 
+% radioRx.OverrunOutputPort = true;
+% 
+% % 4. 执行数据采集
+% disp(['正在启动接收机... 目标采集长度: ', num2str(capture_length), ' 个采样点']);
+% 
+% len = uint32(0);
+% % 预分配内存，保证系统运行速度
+% rcvdSignal = complex(zeros(capture_length, 1)); 
+% 
+% try
+%     % 由于硬件启动有一点点延迟，前几帧可能是空的，我们用循环确保拿到有效数据
+%     while len <= 0
+%         [rcvdSignal, len, overrun] = step(radioRx);
+%     end
+% 
+%     disp('数据采集完成！正在保存文件...');
+%     % 保存供下一步解包使用
+%     save('rx_from_usrp.mat', 'rcvdSignal');
+%     disp('已保存至 rx_from_usrp.mat，可以进行接收端解同步与分析了。');
+% 
+% catch ME
+%     disp('采集发生错误。');
+%     disp('-------- 错误详情 --------');
+%     disp(ME.message);
+% end
+% % 无论成功失败，务必释放接收机资源
+% release(radioRx);
+%% USRP 硬件接收端采集代码 (USRP_Rx.m) - 强化版
+clear; clc;
+
+% 1. 基础参数获取
+load('tx_to_usrp.mat', 'final_tx_payload', 'simParams');
+
+% 2. USRP 硬件参数配置
+rxPlatform      = 'X310';               
+rxIPAddress     = '192.168.255.82';       
+rxCenterFreq    = simParams.simulation.centerFrequency; 
+rxGain          = 5;                   % 接收增益 (dB) 
+rxClockRate     = 184.32e6;               
+rxDecimation    = 96;                  
+fs              = rxClockRate / rxDecimation; % 1.92 MHz
+
+% 【核心修改 1】：按绝对物理时间截取
+capture_duration = 3; % 强制录制 3 秒钟 (足以覆盖十几个循环周期)
+capture_length   = round(fs * capture_duration);   
+
+% 3. 初始化接收端对象
+radioRx = comm.SDRuReceiver(...
+    'Platform',             rxPlatform, ...
+    'IPAddress',            rxIPAddress, ...
+    'MasterClockRate',      rxClockRate, ...
+    'CenterFrequency',      rxCenterFreq, ...
+    'Gain',                 rxGain, ...
+    'DecimationFactor',     rxDecimation, ...
+    'SamplesPerFrame',      capture_length, ... 
+    'OutputDataType',       'double');
+radioRx.OverrunOutputPort = true;
+
+% 4. 执行数据采集
+disp(['正在启动接收机... 目标采集长度: ', num2str(capture_length), ' 个采样点 (约 ', num2str(capture_duration), ' 秒)']);
+len = uint32(0);
+rcvdSignal = complex(zeros(capture_length, 1)); 
+
+try
+    while len <= 0
+        % 【核心修改 2】：提取 overrun 状态
+        [rcvdSignal, len, overrun] = step(radioRx);
+    end
+    
+    disp('-> 数据采集完成！');
+    if overrun
+        warning('严重警告：发生接收溢出 (Overrun - O)！电脑处理速度未跟上，数据可能存在结构性丢点错位！');
+    else
+        disp('-> 链路极其健康，未发生溢出丢点。');
+    end
+    
+    save('rx_from_usrp.mat', 'rcvdSignal');
+    disp('已保存至 rx_from_usrp.mat，可以进行接收端解同步与分析了。');
+    
+catch ME
+    disp('采集发生错误。-------- 错误详情 --------');
+    disp(ME.message);
+end
+
+release(radioRx);
